@@ -1,0 +1,36 @@
+# generated — do not edit
+root_agent:
+  agent_type: Agent
+  multiagent: null
+  agentgateway: false
+  name: maintenance_swarm
+  description: 'Plant maintenance assistant: triage, diagnosis, spare parts and work
+    orders.'
+  context_manager: auto
+  model:
+    provider: BedRock
+    BedrockModel:
+      model_id: global.anthropic.claude-sonnet-4-6
+      region_name: us-east-1
+      temperature: 0.2
+      max_tokens: 2048
+  system_prompt: 'Not used in swarm mode: each sub-agent below has its own prompt.'
+  tool_agents:
+  - config_path: tool_agents/triage_agent.yaml
+  - config_path: tool_agents/diagnosis_agent.yaml
+  - config_path: tool_agents/inventory_agent.yaml
+  - config_path: tool_agents/work_order_agent.yaml
+  orchestration:
+    mode: swarm
+    entry_agent: triage_agent
+    max_handoffs: 10
+    max_iterations: 15
+    execution_timeout: 600.0
+    node_timeout: 180.0
+  project_id: plant-ops
+  workspace_id: ws_dev
+  metadata_fields:
+    domain: maintenance
+    test: swarm-kb-dynamodb
+  Observability:
+    Platform_Name: fiddler

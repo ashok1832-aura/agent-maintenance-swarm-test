@@ -1,0 +1,89 @@
+[project]
+name = "aws-multiagent-orchestrator"
+version = "0.1.0"
+requires-python = ">=3.13"
+dependencies = [
+    "strands-agents>=1.0.0",
+    "boto3>=1.35.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "python-dotenv>=1.1.1",
+    "PyYAML>=6.0.3",
+    "requests>=2.32.0",
+    # Fiddler observability stack — used by common/observability/providers/fiddler/
+    # (traces via Strands SDK auto-instrumentation + provisioning) and
+    # common/evaluation/providers/fiddler/ (deploy-time offline evals). Both
+    # MUST ship in the production install, not the dev extra — main.py imports
+    # from common.* at container startup and _configure imports these eagerly.
+    # Without them, the runtime silently degrades to no observability and only
+    # the container log shows ModuleNotFoundError.
+    #
+    # ONE Fiddler SDK for the whole GenAI pipeline:
+    #   - fiddler-evals (module `fiddler_evals`) — owns Project + Application
+    #     provisioning (scoped to ProjectAssetType.GEN_AI_APP) AND the
+    #     offline Experiments runner. Runtime and deploy-time both go through
+    #     it so entities land under the same Project. See
+    #     provision_fiddler_entities in fiddler_strands_sdk.py for why
+    #     `fiddler-client`'s Project.get_or_create is a trap here — it
+    #     defaults to ML_MODEL asset type and 400s any subsequent Application.
+    #   - fiddler-strands (module `fiddler_strandsagents`) — the Strands
+    #     Agent instrumentor + FiddlerInstrumentationHook that enriches
+    #     spans with Fiddler-specific attributes. It does NOT ship an
+    #     exporter; we install our own OTLPSpanExporter below.
+    #
+    # `fiddler-otel` and `fiddler-client` stay OUT — we import from neither.
+    "fiddler-strands>=0.6.0",
+    "fiddler-evals>=0.6.0",
+    # OTel pieces we import DIRECTLY in fiddler_strands_sdk._configure to
+    # construct the OTLP HTTP exporter with headers-as-dict (bypassing
+    # StrandsTelemetry.setup_otlp_exporter, whose env-var parser truncates
+    # "Bearer <token>" at the space and produces 401 on every export).
+    # fiddler-strands pulls these transitively; declaring them here surfaces
+    # a future version drift instead of hiding it.
+    "opentelemetry-sdk>=1.30.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.30.0",
+    # pandas is used by the deploy-time eval runner (common/evaluation/...
+    # /run_experiment.py::_load_dataframe) to `pd.read_csv` the ground-truth
+    # CSV before handing it to fiddler-evals as a Dataset. fiddler-evals no
+    # longer pulls pandas transitively, so we declare it. Do NOT drop this
+    # again on the grounds that "the old Model.publish path used it" — the
+    # eval runner still needs it end-to-end.
+    "pandas>=2.2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-cov>=6.0.0",
+    "httpx>=0.27.0",
+    "ruff>=0.9.0",
+    "mypy>=1.13.0",
+    "types-PyYAML>=6.0.12",
+    "types-requests>=2.32.0",
+    "responses>=0.25.0",
+    "boto3-stubs[bedrock-agent-runtime,bedrock-agentcore-control,ecr,sts]>=1.35.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+ignore_missing_imports = true
+explicit_package_bases = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--cov=src --cov-report=term-missing"

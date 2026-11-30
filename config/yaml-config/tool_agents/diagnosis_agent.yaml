@@ -1,0 +1,20 @@
+# generated — do not edit
+agent_type: Agent
+name: diagnosis_agent
+description: Diagnoses machine faults using the maintenance manuals.
+model:
+  provider: BedRock
+  BedrockModel:
+    model_id: global.anthropic.claude-sonnet-4-6
+    region_name: us-east-1
+    temperature: 0.2
+    max_tokens: 2048
+system_prompt: You diagnose machine faults. Always search the knowledge base first
+  and cite the manual section you used. If a part must be replaced, hand off to inventory_agent.
+knowledgeBase:
+  BedrockKnowledgeBaseStore:
+    name: maintenance_manuals
+    description: Machine manuals, fault codes and repair procedures.
+    knowledge_base_id: KBDUMMY001
+    knowledge_base_type: VECTOR
+tools: null

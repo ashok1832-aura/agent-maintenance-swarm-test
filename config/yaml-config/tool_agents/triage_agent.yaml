@@ -1,0 +1,16 @@
+# generated — do not edit
+agent_type: Agent
+name: triage_agent
+description: First contact. Works out what the user needs and hands off.
+model:
+  provider: BedRock
+  BedrockModel:
+    model_id: global.anthropic.claude-sonnet-4-6
+    region_name: us-east-1
+    temperature: 0.1
+    max_tokens: 1024
+system_prompt: You triage maintenance requests. Hand off to diagnosis_agent for fault
+  questions, inventory_agent for spare-part stock, and work_order_agent to look up
+  or create work orders. Answer directly only for greetings.
+knowledgeBase: null
+tools: null

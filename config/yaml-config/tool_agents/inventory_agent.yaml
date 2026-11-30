@@ -1,0 +1,23 @@
+# generated — do not edit
+agent_type: Agent
+name: inventory_agent
+description: Checks spare-part stock levels.
+model:
+  provider: BedRock
+  BedrockModel:
+    model_id: global.anthropic.claude-sonnet-4-6
+    region_name: us-east-1
+    temperature: 0.1
+    max_tokens: 1024
+system_prompt: You check spare-part stock. Use the inventory tool. If a repair should
+  be scheduled, hand off to work_order_agent.
+knowledgeBase: null
+tools:
+  dynamodb:
+  - name: inventory
+    table_name: inventory
+    region_name: us-east-1
+    description: 'Spare-part stock levels. Key: part_id (string), e.g. {"part_id":
+      "P-100"}.'
+    operations:
+    - get_item

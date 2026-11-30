@@ -1,0 +1,583 @@
+
+
+
+version: 0.2
+
+# AWS CodeBuild spec for the "Custom Agent" (Option B) production deployment path:
+# https://strandsagents.com/docs/user-guide/deploy/deploy_to_bedrock_agentcore/python/#choose-your-deployment-approach
+#
+# This is the AWS counterpart of the GCP template's cloudbuild.yaml: the same
+# consecutive steps, in the same order, expressed in CodeBuild's phase model.
+#
+#   STEP 1  resolve-config    resolve every input from env / SSM; prepare ECR
+#   STEP 2  generate-config   merge config/yaml-config/ -> src/config/agent-config.yaml
+#   STEP 3  metadata-create   register an `in_progress` version record
+#   STEP 4  build-image       build the linux/arm64 image, push it to ECR
+#   STEP 5  deploy            create/update the Bedrock AgentCore Runtime
+#   STEP 5.5 evaluate         (opt-in via payload) run Fiddler Experiment against
+#                             the deployed runtime; best-effort, never blocks STEP 6
+#   STEP 6  metadata-update   PATCH the real outcome onto the version record
+#
+# ---------------------------------------------------------------------------
+# How this repository gets built (master-pipeline-aws)
+# ---------------------------------------------------------------------------
+# Nothing here needs to be wired up by hand. The Backstage scaffolder creates the
+# repository from this template and then invokes the master pipeline once:
+#
+#   aws codebuild start-build --project-name master-pipeline-aws \
+#     --environment-variables-override \
+#       name=REPO_NAME,value=<repo>,type=PLAINTEXT \
+#       name=REPO_OWNER,value=<org>,type=PLAINTEXT \
+#       name=SERVICE_ROLE_ARN,value=arn:aws:iam::<acct>:role/aura-framework/aura-cb-<repo>-role,type=PLAINTEXT \
+#       name=BRANCH_PATTERN,value='^refs/heads/main$',type=PLAINTEXT \
+#       name=TEMPLATE_KIND,value=<kind>,type=PLAINTEXT \
+#       name=ENVIRONMENT,value=<env>,type=PLAINTEXT
+#
+# master-pipeline-aws then terraforms, for this repository only:
+#   * a CodeBuild project `aura-cb-<repo>` whose buildspec is THIS file,
+#   * a repository-scoped GitHub webhook (push on the branch + gated PR builds),
+#   * a CloudWatch log group with explicit retention,
+# and starts the first build. Every subsequent push to the branch triggers this
+# buildspec automatically through that webhook — there is no per-repo IAM, role,
+# webhook or trigger work left to do here. The build runs as SERVICE_ROLE_ARN,
+# provisioned by the landing zone and passed in by the master pipeline, so this
+# file never creates or assumes a role of its own.
+#
+# ---------------------------------------------------------------------------
+# Inputs
+# ---------------------------------------------------------------------------
+# The master pipeline sets no environment variables on the child project (by
+# design — it never widens the blast radius of a generated repo). So each value
+# below is resolved as: environment variable, else SSM Parameter Store, else a
+# default. A missing SSM parameter is not an error in general; the two required
+# values (AGENTCORE_EXECUTION_ROLE_ARN, METADATA_SERVICE_FUNCTION) fail loudly.
+#
+# Two prefixes, because the values have two different lifetimes.
+# SSM_PARAMETER_PREFIX holds this template's own deploy-time config.
+# AGENTCORE_SSM_PREFIX holds account-wide config shared by every agent template —
+# the runtime execution role and the metadata service are one each per account, so
+# filing them under a template-specific prefix would mean re-seeding the same
+# value per template.
+#
+#   AGENTCORE_EXECUTION_ROLE_ARN  required  <agentcore-prefix>/AGENTCORE_EXECUTION_ROLE_ARN
+#   METADATA_SERVICE_FUNCTION     required  <agentcore-prefix>/metadata-service-function
+#                                           Function name or ARN, not a URL: STEPs 3 and 6
+#                                           invoke the Lambda directly. Unset (or set to a
+#                                           URL) fails the build at STEP 1 — an agent that
+#                                           deploys without a metadata record is invisible
+#                                           to the platform, so this is a misconfiguration,
+#                                           not an opt-out.
+#   AGENTCORE_GATEWAY_URL         optional  <prefix>/agentcore-gateway-url
+#                                           Load-bearing at deploy time: when the
+#                                           generated config sets `agentgateway: true`,
+#                                           MultiAgentBuilder.validate_config() requires
+#                                           this to be set or STEP 5 fails.
+#   IMAGE_REPO_NAME               optional  env var only; defaults to the repository name
+#   IMAGE_TAG                     optional  defaults to the resolved commit SHA
+#   SCAFFOLD_TYPE                 optional  defaults to multiagent_orchestrator
+#
+# Fiddler observability values (only when `Observability.Platform_Name: fiddler`
+# is set in the scaffold payload — that flag rides through into the merged
+# agent-config.yaml and is read at deploy time by Config.observability_platform,
+# NOT resolved here):
+#   FIDDLER_URL                   optional  <agentcore-prefix>/fiddler-url
+#                                           Plain SSM (a URL, not a secret). One Fiddler
+#                                           tenant per account. Passed to the runtime as is.
+#   FIDDLER_SECRET_ARN            optional  <agentcore-prefix>/fiddler-secret-arn
+#                                           ARN of an AWS Secrets Manager secret whose
+#                                           SecretString is JSON: {"FIDDLER_TOKEN":"<token>"}.
+#                                           STEP 1 reads the token into the BUILD environment
+#                                           (STEPs 5.5 and 5.6 call Fiddler). The runtime gets
+#                                           only the ARN and reads the token itself. Never put
+#                                           the token in SSM plaintext or a runtime env var
+#                                           (SEC-04).
+#
+# Purely *runtime* settings (Bedrock model id, AgentCore identity provider, ...)
+# are deliberately NOT resolved here: the only env vars agent_deploy.py passes to the
+# AgentCore Runtime are the Fiddler ones (FIDDLER_URL, FIDDLER_SECRET_ARN, AGENT_NAME,
+# ...). src/config/config.py reads everything else from the generated
+# src/config/agent-config.yaml, the single source of truth for runtime-only settings.
+#
+# Secrets are never passed as PLAINTEXT environment variables (master-pipeline
+# SEC-04) — none of the values above are secrets; they are ARNs, URLs and names.
+#
+# ---------------------------------------------------------------------------
+# Requirements on the CodeBuild project (set by master-pipeline, not here)
+# ---------------------------------------------------------------------------
+#   * privileged mode ON — `docker buildx` needs a Docker daemon. The template
+#     kind used for this repo must map to a privileged compute entry in
+#     master-pipeline's `local.compute` catalogue.
+#   * service role permissions: ECR create/describe/push, ssm:GetParameter on
+#     <prefix>/*, the CodeBuild policy from
+#     https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-permissions.html,
+#     bedrock-agentcore:CreateAgentRuntime/UpdateAgentRuntime/ListAgentRuntimes,
+#     and iam:PassRole for AGENTCORE_EXECUTION_ROLE_ARN.
+#   * lambda:InvokeFunction on the metadata service function, for STEPs 3 and 6.
+#     Both steps invoke it directly with an API-Gateway-shaped event, which the
+#     Lambda Web Adapter turns back into an HTTP request (see
+#     src/utils/metadata_client.py). A function URL + lambda:InvokeFunctionUrl was
+#     tried first and abandoned: that action is denied above the account level here,
+#     and surfaces only as an unexplained 403. Without this permission both steps
+#     fail after their retries, and the build fails with them — a deploy whose status
+#     was never recorded is not reported as a success.
+
+env:
+  variables:
+    # Root of the SSM parameter tree holding this template's deploy-time config.
+    SSM_PARAMETER_PREFIX: /aura/multiagent-orchestrator
+    # Account-wide AgentCore config, shared by every agent template (see Inputs).
+    AGENTCORE_SSM_PREFIX: /aura/agentcore
+    SCAFFOLD_TYPE: multiagent_orchestrator
+    # Handoff files: STEP 3 -> STEP 5 -> STEP 6. Absolute paths so every phase's
+    # shell finds them regardless of its working directory.
+    METADATA_IDS_PATH: /tmp/metadata_ids.json
+    DEPLOY_RESULT_PATH: /tmp/deploy_result.json
+
+phases:
+  install:
+    on-failure: ABORT
+    runtime-versions:
+      python: 3.13
+    commands:
+      - echo '=== INSTALL - uv + project dependencies ==='
+      - curl -LsSf https://astral.sh/uv/install.sh | sh
+      - export PATH="$HOME/.local/bin:$PATH"
+      - uv --version
+      # --frozen: uv.lock is authoritative; a drifted pyproject.toml fails here
+      # rather than silently resolving something different from local runs.
+      # No --no-cache: the cache.paths entry at the bottom of this file preserves
+      # /root/.cache/uv between builds, which --no-cache would leave permanently empty.
+      - uv sync --frozen
+
+  pre_build:
+    on-failure: ABORT
+    commands:
+      - export PATH="$HOME/.local/bin:$PATH"
+
+      - echo '=== STEP 1/6 resolve-config - environment, SSM, ECR ==='
+      - |
+        set -euo pipefail
+
+        # Value resolution: environment variable wins, then SSM, then the caller's
+        # default. A miss is not an error here — resolve() only gathers values; the
+        # required ones are enforced below, after the whole table is populated.
+        resolve() {  # resolve VAR_NAME /full/ssm/parameter/name [default]
+          local var="$1" name="$2" default="${3:-}" value
+          value="$(printenv "${var}" || true)"
+          if [ -z "${value}" ]; then
+            # No --with-decryption: every parameter here is a plain String (see
+            # Inputs above) and the service role is not granted kms:Decrypt.
+            value="$(aws ssm get-parameter --name "${name}" \
+              --query 'Parameter.Value' --output text 2>/tmp/ssm.err || true)"
+            [ "${value}" = "None" ] && value=""
+            # ParameterNotFound is expected for the optional values. AccessDenied
+            # is a misconfigured role wearing the same "unset" disguise — name it,
+            # or the next reader debugs the wrong problem.
+            if [ -z "${value}" ] && grep -q AccessDenied /tmp/ssm.err 2>/dev/null; then
+              echo "WARN [${var}] cannot read ${name}: build role denied ssm:GetParameter" >&2
+            fi
+          fi
+          [ -z "${value}" ] && value="${default}"
+          printf '%s=%s\n' "${var}" "${value}" >> /tmp/build.env
+        }
+
+        : > /tmp/build.env
+
+        # CodeBuild always sets AWS_DEFAULT_REGION; src/config/config.py reads AWS_REGION.
+        printf 'AWS_REGION=%s\n' "${AWS_REGION:-${AWS_DEFAULT_REGION}}" >> /tmp/build.env
+
+        # REPO_NAME is required by metadata_create and is not agent config, so it
+        # is not in the YAML. The master pipeline names this project
+        # `aura-cb-<repo>`, and CODEBUILD_BUILD_ID is "<project>:<uuid>" — so the
+        # project name is the authoritative source here. Fall back to the git URL.
+        if [ -z "${REPO_NAME:-}" ]; then
+          PROJECT_NAME="${CODEBUILD_BUILD_ID%%:*}"
+          REPO_NAME="${PROJECT_NAME#aura-cb-}"
+          if [ -z "${REPO_NAME}" ] || [ "${REPO_NAME}" = "${PROJECT_NAME}" ]; then
+            REPO_NAME="$(basename "${CODEBUILD_SOURCE_REPO_URL:-unknown}" .git)"
+          fi
+        fi
+        printf 'REPO_NAME=%s\n' "${REPO_NAME}" >> /tmp/build.env
+        # SCAFFOLD_TYPE is not written here: env.variables already exports it into
+        # every phase's shell.
+
+        # Account-wide, so it comes from AGENTCORE_SSM_PREFIX, not this template's tree.
+        resolve AGENTCORE_EXECUTION_ROLE_ARN "${AGENTCORE_SSM_PREFIX}/AGENTCORE_EXECUTION_ROLE_ARN"
+        # Account-wide too: one metadata service serves every template. The function
+        # name/ARN, not a URL — STEPs 3 and 6 invoke the Lambda directly.
+        resolve METADATA_SERVICE_FUNCTION    "${AGENTCORE_SSM_PREFIX}/metadata-service-function"
+        # Required by STEP 5's validate_config() when agentgateway is enabled.
+        resolve AGENTCORE_GATEWAY_URL        "${SSM_PARAMETER_PREFIX}/agentcore-gateway-url"
+        # One ECR repository per agent repository — mirrors the one-project-per-repo
+        # model the master pipeline enforces. Derived from REPO_NAME, not SSM: the
+        # name is already implied by the project the master pipeline created, so a
+        # parameter would only ever restate it.
+        printf 'IMAGE_REPO_NAME=%s\n' "${IMAGE_REPO_NAME:-${REPO_NAME}}" >> /tmp/build.env
+
+        # ---- Fiddler observability (optional) ----------------------------------
+        # Account-wide (one Fiddler tenant + one secret per account), so both come from
+        # AGENTCORE_SSM_PREFIX:
+        #   FIDDLER_URL         plain SSM; agent_deploy.py passes it to the runtime as is
+        #   FIDDLER_SECRET_ARN  a Secrets Manager secret, JSON {"FIDDLER_TOKEN": "<token>"};
+        #                       the runtime gets only the ARN and reads the token itself
+        # The token is also read here into the BUILD environment, because STEPs 5.5
+        # (evaluation) and 5.6 (evaluator rules) call Fiddler from the build.
+        #
+        # Optional: anything unset or unreadable leaves the values empty, and tracing /
+        # evaluation then no-op. Observability.Platform_Name (whether Fiddler is used at
+        # all) comes from the payload via agent-config.yaml, not from SSM.
+        resolve FIDDLER_URL        "${AGENTCORE_SSM_PREFIX}/fiddler-url"
+        resolve FIDDLER_SECRET_ARN "${AGENTCORE_SSM_PREFIX}/fiddler-secret-arn"
+
+        set -a; . /tmp/build.env; set +a
+        if [ -n "${FIDDLER_SECRET_ARN:-}" ]; then
+          # python3 (jq isn't on every CodeBuild image) parses the JSON and appends the
+          # token to build.env itself, so it never passes through a shell variable or a log.
+          if ! aws secretsmanager get-secret-value --secret-id "${FIDDLER_SECRET_ARN}" \
+                 --query SecretString --output text 2>/tmp/secrets.err \
+               | python3 -c "
+        import json, sys
+        token = str(json.loads(sys.stdin.read()).get('FIDDLER_TOKEN') or '')
+        with open('/tmp/build.env', 'a') as env:
+            env.write('FIDDLER_TOKEN=' + token + chr(10))
+        print('INFO STEP 1 FIDDLER_TOKEN from Secrets Manager:', 'set' if token else 'MISSING')
+        " 2>/tmp/parse.err; then
+            echo "WARN STEP 1 could not read the Fiddler secret ${FIDDLER_SECRET_ARN}; tracing and evaluation will be off" >&2
+          fi
+        else
+          echo "INFO STEP 1 FIDDLER_SECRET_ARN unset — Fiddler token not fetched"
+        fi
+
+        set -a; . /tmp/build.env; set +a
+
+        # ---- The hard requirements -----------------------------------------------
+        # Both are checked here, before metadata-create, so a misconfigured project
+        # fails on a cheap step and never leaves a dangling `in_progress` record or an
+        # image pushed for a deploy that cannot be recorded.
+        #
+        # When this phase fails, CodeBuild echoes this entire command block into the
+        # log a second time, so a lone `echo ... >&2` is easy to mistake for the `if`
+        # statement that produced it. Every guard below therefore prints a banner that
+        # names the single variable at fault, and exits with
+        # a code unique to that guard, so the cause is identifiable from the phase's
+        # exit status alone, without reading the log at all:
+        #   exit 2  AGENTCORE_EXECUTION_ROLE_ARN unset
+        #   exit 3  METADATA_SERVICE_FUNCTION unset
+        #   exit 4  METADATA_SERVICE_FUNCTION set to a URL instead of a name/ARN
+        fail_required() {  # fail_required EXIT_CODE VAR SSM_PARAM REASON [NOTE...]
+          local code="$1" var="$2" param="$3" reason="$4" msg
+          shift 4
+          msg=$(
+            echo '########################################################################'
+            echo "ERROR BUILD FAILED at STEP 1/6 - ${var} ${reason}"
+            echo '########################################################################'
+            echo "  Variable  : ${var}"
+            echo "  Reason    : ${reason}"
+            echo "  Looked in : env var ${var}, then SSM ${param}"
+            echo "  Fix       : set ${var} on the CodeBuild project, or seed the SSM"
+            echo "              parameter ${param}"
+            for note in "$@"; do
+              echo "  Note      : ${note}"
+            done
+            echo "  Exit code : ${code} (unique to this check)"
+            echo '########################################################################'
+          )
+          # Once, to stderr: CodeBuild merges both streams into the same CloudWatch
+          # stream, so echoing to stdout as well would only duplicate the banner.
+          echo "${msg}" >&2
+          exit "${code}"
+        }
+
+        # Printed before the guards, so the log always states what was resolved —
+        # a passing build shows the same two lines, which makes a later diff obvious.
+        echo "INFO STEP 1 resolved AGENTCORE_EXECUTION_ROLE_ARN=${AGENTCORE_EXECUTION_ROLE_ARN:-(unset)}"
+        echo "INFO STEP 1 resolved METADATA_SERVICE_FUNCTION=${METADATA_SERVICE_FUNCTION:-(unset)}"
+
+        if [ -z "${AGENTCORE_EXECUTION_ROLE_ARN}" ]; then
+          fail_required 2 AGENTCORE_EXECUTION_ROLE_ARN \
+            "${AGENTCORE_SSM_PREFIX}/AGENTCORE_EXECUTION_ROLE_ARN" \
+            "is not set" \
+            "STEP 5 passes this role to AgentCore Runtime; there is no default." \
+            "This is NOT the metadata service - METADATA_SERVICE_FUNCTION resolved to '${METADATA_SERVICE_FUNCTION:-(unset)}'."
+        fi
+        # Metadata reporting is mandatory: an agent that deploys without a metadata
+        # record is invisible to the platform, so an unset value is a misconfigured
+        # project, not an opt-out. STEPs 3 and 6 enforce the same rule at the point of
+        # use; this check just fails faster and with a more specific message.
+        if [ -z "${METADATA_SERVICE_FUNCTION}" ]; then
+          fail_required 3 METADATA_SERVICE_FUNCTION \
+            "${AGENTCORE_SSM_PREFIX}/metadata-service-function" \
+            "is not set" \
+            "Expected the Lambda function name or ARN (e.g. aura-agent-metadata-service) - STEPs 3 and 6 invoke it directly." \
+            "An agent that deploys without a metadata record is invisible to the platform, so this is a misconfiguration, not an opt-out." \
+            "This is NOT the execution role - AGENTCORE_EXECUTION_ROLE_ARN resolved to '${AGENTCORE_EXECUTION_ROLE_ARN}'."
+        fi
+        # The other half of the same misconfiguration, caught here rather than 100
+        # log-lines later in STEP 3: a function URL passes the emptiness check above
+        # but can never be invoked (see src/utils/metadata_client.py).
+        case "${METADATA_SERVICE_FUNCTION}" in
+          http://*|https://*)
+            fail_required 4 METADATA_SERVICE_FUNCTION \
+              "${AGENTCORE_SSM_PREFIX}/metadata-service-function" \
+              "is a URL, not a function name or ARN" \
+              "Got: ${METADATA_SERVICE_FUNCTION}" \
+              "STEPs 3 and 6 call lambda:InvokeFunction directly, which takes a name or ARN." \
+              "A function URL + lambda:InvokeFunctionUrl was tried and abandoned: that action is denied above the account level here."
+            ;;
+        esac
+
+        AWS_ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+        IMAGE_TAG="${IMAGE_TAG:-${CODEBUILD_RESOLVED_SOURCE_VERSION}}"
+        REGISTRY_URI="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
+        # Only these two cross the phase boundary: config.py reads AGENT_IMAGE_URI,
+        # and IMAGE_TAG is kept for the logs. AWS_ACCOUNT_ID and REGISTRY_URI are
+        # used only in this shell, below.
+        {
+          printf 'IMAGE_TAG=%s\n'       "${IMAGE_TAG}"
+          printf 'AGENT_IMAGE_URI=%s\n' "${REGISTRY_URI}/${IMAGE_REPO_NAME}:${IMAGE_TAG}"
+        } >> /tmp/build.env
+
+        echo "INFO repo=${REPO_NAME} region=${AWS_REGION} image=${REGISTRY_URI}/${IMAGE_REPO_NAME}:${IMAGE_TAG}"
+        echo "INFO metadata service: ${METADATA_SERVICE_FUNCTION}"
+
+        echo "Ensuring ECR repository '${IMAGE_REPO_NAME}' exists..."
+        aws ecr describe-repositories --repository-names "${IMAGE_REPO_NAME}" \
+          --region "${AWS_DEFAULT_REGION}" >/dev/null 2>&1 \
+          || aws ecr create-repository --repository-name "${IMAGE_REPO_NAME}" \
+               --image-scanning-configuration scanOnPush=true \
+               --region "${AWS_DEFAULT_REGION}" >/dev/null
+
+        aws ecr get-login-password --region "${AWS_DEFAULT_REGION}" \
+          | docker login --username AWS --password-stdin "${REGISTRY_URI}"
+
+      - echo '=== STEP 2/6 generate-config - merge agent-config.yaml ==='
+      - |
+        set -euo pipefail
+        set -a; . /tmp/build.env; set +a
+        # Merges the committed config/yaml-config/*.yaml into
+        # src/config/agent-config.yaml. Every later step consumes that YAML.
+        # Those files are rendered at scaffold time by
+        # aura-agent-builder-orchestrator-aws, not here.
+        uv run python -m src.config.agent_config_generator
+        test -s src/config/agent-config.yaml
+
+      - echo '=== STEP 3/6 metadata-create - register in_progress version ==='
+      - |
+        set -euo pipefail
+        set -a; . /tmp/build.env; set +a
+        # Writes {agent_id, version_id} to METADATA_IDS_PATH for STEP 6. Exits
+        # non-zero when the record could not be created, which aborts this phase
+        # (on-failure: ABORT) before STEP 4 builds an image for a deploy that would
+        # have no record to report against.
+        uv run python -m src.utils.metadata_create
+
+  # on-failure CONTINUE so post_build always reports the outcome. CodeBuild still
+  # marks the overall build FAILED, and a failure here skips the remaining
+  # commands of this phase — so a broken image build never reaches the deploy.
+  build:
+    on-failure: CONTINUE
+    commands:
+      - export PATH="$HOME/.local/bin:$PATH"
+
+      - echo '=== STEP 4/6 build-image - linux/arm64 -> ECR ==='
+      - |
+        set -euo pipefail
+        set -a; . /tmp/build.env; set +a
+        # Bedrock AgentCore Runtime accepts linux/arm64 images only. On an x86
+        # CodeBuild image that needs qemu; on an aarch64 one this is a no-op.
+        docker run --privileged --rm tonistiigi/binfmt --install arm64 >/dev/null 2>&1 || true
+        # The CodeBuild container is fresh per build, so the builder cannot already
+        # exist; a failure here is real and should stop the build.
+        docker buildx create --use --name agentcore >/dev/null
+        echo "Building ${AGENT_IMAGE_URI} (linux/arm64)..."
+        docker buildx build --platform linux/arm64 -t "${AGENT_IMAGE_URI}" --push .
+        echo "Image pushed: ${AGENT_IMAGE_URI}"
+
+      - echo '=== STEP 5/6 deploy - create/update Bedrock AgentCore Runtime ==='
+      - |
+        set -euo pipefail
+        set -a; . /tmp/build.env; set +a
+        # Registers the pushed image with AgentCore Runtime via boto3. Writes the
+        # outcome to DEPLOY_RESULT_PATH and always exits 0 by design — STEP 6 is
+        # what turns a failed deploy into a failed build.
+        uv run python src/agent_deploy.py
+
+      - echo '=== STEP 5.5/6 evaluate - Fiddler Experiment (best-effort) ==='
+      - |
+        set -euo pipefail
+        set -a; . /tmp/build.env; set +a
+        # Deploy-time Fiddler evaluation is opt-in through the scaffold payload:
+        # a non-empty Observability.Evaluation URL turns it on. If the caller
+        # omitted it, this step is a clean no-op. Failure here NEVER blocks the
+        # build — evaluation results live in the Fiddler UI; a bad eval must
+        # not roll back an otherwise-good deploy. STEP 6 still runs and
+        # reports the real deploy outcome.
+        #
+        # Inputs come from the merged agent-config.yaml (root_agent.Observability.*)
+        # — the same block that shaped STEP 5's env vars. We pull three fields:
+        #   Evaluation             -> EVAL_DATASET  (s3:// or https:// S3 URL)
+        #   Evaluator_Model        -> FIDDLER_EVALUATOR_MODEL (e.g. fiddler/llama3.1-8b)
+        #   Evaluator_Credential   -> FIDDLER_EVAL_CREDENTIAL_NAME (Fiddler LLM-Gateway credential)
+        # The runtime ARN comes from STEP 5's deploy_result.json (`endpoint`
+        # key, always present when status=deployed).
+        # yaml_get takes a dot-path (e.g. root_agent.Observability.Evaluation)
+        # and walks the nested dicts, returning empty string on a miss. The eval
+        # runner reads its settings through common/shared/config.py, which reads
+        # environment variables only (never agent-config.yaml), so every value
+        # it needs MUST be exported here explicitly.
+        # Otherwise, cfg.agent_name silently falls back to "strands-agent"
+        # and Fiddler entities get created under the wrong project name.
+        # Dot-path segments can be `[N]` to index into a list.
+        yaml_get() {
+          uv run python -c "
+        import re, sys, yaml
+        d = yaml.safe_load(open('src/config/agent-config.yaml')) or {}
+        for k in '$1'.split('.'):
+            m = re.match(r'^([A-Za-z_][\w]*)\[(\d+)\]$', k)
+            if m:
+                key, idx = m.group(1), int(m.group(2))
+                d = (d.get(key) if isinstance(d, dict) else None)
+                d = d[idx] if isinstance(d, list) and 0 <= idx < len(d) else None
+            else:
+                d = (d.get(k) if isinstance(d, dict) else None)
+        sys.stdout.write('' if d is None else str(d))
+        "
+        }
+        EVAL_DATASET_VALUE="$(yaml_get root_agent.Observability.Evaluation)"
+        if [ -z "${EVAL_DATASET_VALUE}" ]; then
+          echo "INFO STEP 5.5 no Observability.Evaluation in payload — skipping evaluation."
+          exit 0
+        fi
+        # Only run if STEP 5 actually deployed something. deploy_result.json
+        # was synthesised as `status=failed` by STEP 6 fallback logic — but
+        # STEP 5.5 runs BEFORE that fallback, so an absent/empty file here
+        # means STEP 5 didn't write one at all. Either way, no ARN → skip.
+        if [ ! -s "${DEPLOY_RESULT_PATH}" ]; then
+          echo "WARN STEP 5.5 no deploy result — skipping evaluation."
+          exit 0
+        fi
+        DEPLOY_STATUS="$(uv run python -c "
+        import json
+        print(json.load(open('${DEPLOY_RESULT_PATH}')).get('status',''))
+        ")"
+        if [ "${DEPLOY_STATUS}" != "deployed" ]; then
+          echo "WARN STEP 5.5 STEP 5 did not deploy (status=${DEPLOY_STATUS}) — skipping evaluation."
+          exit 0
+        fi
+        RUNTIME_ARN_VALUE="$(uv run python -c "
+        import json
+        print(json.load(open('${DEPLOY_RESULT_PATH}')).get('endpoint',''))
+        ")"
+        if [ -z "${RUNTIME_ARN_VALUE}" ]; then
+          echo "WARN STEP 5.5 no runtime ARN in deploy result — skipping evaluation."
+          exit 0
+        fi
+        # AGENT_NAME anchors every derived Fiddler entity name (project =
+        # <name>-project, application = <name>-application). Missing here
+        # would silently default to "strands-agent" and land the Application
+        # under a wrong / possibly ML_MODEL-scoped project (Fiddler 400s).
+        AGENT_NAME_VALUE="$(yaml_get root_agent.name)"
+        if [ -z "${AGENT_NAME_VALUE}" ]; then
+          echo "WARN STEP 5.5 root_agent.name missing from agent-config.yaml — skipping evaluation."
+          exit 0
+        fi
+        export AGENT_NAME="${AGENT_NAME_VALUE}"
+        export EVAL_DATASET="${EVAL_DATASET_VALUE}"
+        export FIDDLER_EVALUATOR_MODEL="$(yaml_get root_agent.Observability.Evaluator_Model)"
+        export FIDDLER_EVAL_CREDENTIAL_NAME="$(yaml_get root_agent.Observability.Evaluator_Credential)"
+        export AGENTCORE_RUNTIME_ARN="${RUNTIME_ARN_VALUE}"
+        echo "INFO STEP 5.5 evaluating against ${AGENTCORE_RUNTIME_ARN}"
+        echo "INFO STEP 5.5 agent=${AGENT_NAME} dataset=${EVAL_DATASET}"
+        echo "INFO STEP 5.5 judge=${FIDDLER_EVALUATOR_MODEL:-none} credential=${FIDDLER_EVAL_CREDENTIAL_NAME:-none}"
+        echo "INFO STEP 5.5 retrieved_documents source=agent_response_items"
+        # Never fail the build here — evaluation is an audit layer, not a gate.
+        # Errors surface in the log for triage; STEP 6 still records the real
+        # deploy outcome.
+        set +e
+        uv run python -m common.evaluation.providers.fiddler.run_experiment
+        rc=$?
+        set -e
+        if [ ${rc} -ne 0 ]; then
+          echo "WARN STEP 5.5 evaluation exited ${rc} — continuing (evaluation is best-effort)."
+        else
+          echo "INFO STEP 5.5 evaluation complete."
+        fi
+
+      - echo '=== STEP 5.6/6 monitor - Fiddler Evaluator Rules (Phase 1, best-effort) ==='
+      - |
+        set -euo pipefail
+        set -a; . /tmp/build.env; set +a
+        # Attaches built-in Fiddler evaluators (prompt safety, sentiment, PII,
+        # RAG faithfulness, LLM-judge quality) to the deployed Application so
+        # live traces are scored continuously (Layer 3 monitoring). Idempotent:
+        # rules that already exist for the Application are left as-is. Skipped
+        # cleanly when Fiddler isn't configured or STEP 5 didn't deploy.
+        # NEVER fails the build — monitoring is an audit layer, not a gate.
+        if [ -z "${FIDDLER_URL:-}" ] || [ -z "${FIDDLER_TOKEN:-}" ]; then
+          echo "INFO STEP 5.6 Fiddler not configured — skipping evaluator rules."
+          exit 0
+        fi
+        if [ ! -s "${DEPLOY_RESULT_PATH}" ]; then
+          echo "WARN STEP 5.6 no deploy result — skipping evaluator rules."
+          exit 0
+        fi
+        DEPLOY_STATUS_56="$(uv run python -c "
+        import json
+        print(json.load(open('${DEPLOY_RESULT_PATH}')).get('status',''))
+        ")"
+        if [ "${DEPLOY_STATUS_56}" != "deployed" ]; then
+          echo "WARN STEP 5.6 STEP 5 did not deploy (status=${DEPLOY_STATUS_56}) — skipping evaluator rules."
+          exit 0
+        fi
+        # AGENT_NAME + FIDDLER_EVALUATOR_MODEL/CREDENTIAL_NAME were already
+        # exported by STEP 5.5 above; they persist within this build phase.
+        echo "INFO STEP 5.6 provisioning evaluator rules for agent=${AGENT_NAME:-unset}"
+        set +e
+        uv run python -m common.monitoring.providers.fiddler.setup_evaluator_rules
+        rc=$?
+        set -e
+        if [ ${rc} -ne 0 ]; then
+          echo "WARN STEP 5.6 evaluator-rules provisioning exited ${rc} — continuing (best-effort)."
+        else
+          echo "INFO STEP 5.6 evaluator rules provisioned."
+        fi
+
+  post_build:
+    on-failure: ABORT
+    commands:
+      - export PATH="$HOME/.local/bin:$PATH"
+
+      - echo '=== STEP 6/6 metadata-update - report the real outcome ==='
+      - |
+        set -euo pipefail
+        set -a; . /tmp/build.env 2>/dev/null || true; set +a
+
+        # If STEP 4 or 5 never ran, agent_deploy.py never wrote a result. Synthesise
+        # one so the version record moves off `in_progress` instead of dangling.
+        if [ ! -s "${DEPLOY_RESULT_PATH}" ]; then
+          printf '{"status":"failed","error":"BuildPhaseFailed","detail":"image build or deploy step did not complete - see CodeBuild log %s"}\n' \
+            "${CODEBUILD_BUILD_ID}" > "${DEPLOY_RESULT_PATH}"
+        fi
+
+        # Exits 1 when the deploy failed OR when the status could not be recorded, so
+        # the build result reflects both the deploy itself and whether the platform
+        # actually knows about it.
+        uv run python -m src.utils.metadata_update
+
+      - echo '=== POST_BUILD - collect artefacts ==='
+      - cp "${METADATA_IDS_PATH}" "${DEPLOY_RESULT_PATH}" . 2>/dev/null || true
+
+artifacts:
+  files:
+    - deploy_result.json
+    - metadata_ids.json
+    - src/config/agent-config.yaml
+  # No `name:` override: artifact-name substitution reads *project* environment
+  # variables and the master pipeline sets none, so ${REPO_NAME} expanded to an
+  # empty string ("-deploy-result"). CodeBuild's default already namespaces
+  # artifacts by project (aura-cb-<repo>).
+  discard-paths: 'yes'
+
+cache:
+  paths:
+    - /root/.cache/uv/**/*

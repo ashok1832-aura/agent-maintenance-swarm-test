@@ -1,0 +1,24 @@
+# generated — do not edit
+agent_type: Agent
+name: work_order_agent
+description: Looks up and creates maintenance work orders.
+model:
+  provider: BedRock
+  BedrockModel:
+    model_id: global.anthropic.claude-sonnet-4-6
+    region_name: us-east-1
+    temperature: 0.1
+    max_tokens: 1024
+system_prompt: You look up and create maintenance work orders using the work_orders
+  tools. Confirm the details back to the user.
+knowledgeBase: null
+tools:
+  dynamodb:
+  - name: work_orders
+    table_name: workItems
+    region_name: us-east-1
+    description: 'Maintenance work orders. Key: work_order_id (string), e.g. {"work_order_id":
+      "WO-1001"}.'
+    operations:
+    - get_item
+    - put_item

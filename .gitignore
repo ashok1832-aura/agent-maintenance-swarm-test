@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[oc]
+*.pyo
+build/
+dist/
+wheels/
+*.egg-info/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment / secrets
+src/.env
+.env
+*.env
+
+# Test & coverage artefacts
+.pytest_cache/
+htmlcov/
+.coverage
+coverage.xml
+
+# Type checker / linter caches
+.mypy_cache/
+.ruff_cache/
+
+# IDE
+.vscode/
+.idea/
+*.iml
+
+# Generated config — the merged output only. config/yaml-config/ is NOT ignored: the
+# scaffolder renders it from config/yaml_config_template/ and commits it with the repo.
+src/config/agent-config.yaml
+
+# Metadata-service handoff files (metadata_create -> agent_deploy -> metadata_update).
+# Both default to the working directory, so a local run drops them here.
+metadata_ids.json
+deploy_result.json

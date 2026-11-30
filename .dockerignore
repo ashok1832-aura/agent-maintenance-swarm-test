@@ -1,0 +1,68 @@
+# Docker build context exclusions.
+#
+# This is NOT a duplicate of .gitignore — Docker does not read .gitignore. Without
+# this file, `docker buildx build .` (buildspec.yml STEP 4) uploads the whole working
+# tree to the daemon, and `COPY src/ ./src/` in the Dockerfile copies everything under
+# src/ into the image — including src/.env, which src/.env.example tells developers to
+# create. A shared ECR image must never carry one person's environment file.
+#
+# Kept identical to the aws-multiagent-workflow sibling, which shares this Dockerfile.
+
+# ── Secrets ────────────────────────────────────────────────────────────────────
+# First and most important: src/.env is the documented local-dev location
+# (see src/.env.example), and COPY src/ ./src/ would otherwise bake it in.
+**/.env
+**/.env.*
+!**/.env.example
+
+# ── Virtual environments ───────────────────────────────────────────────────────
+# .venv is by far the largest thing in the context; uv sync rebuilds deps in the
+# image from pyproject.toml + uv.lock, so a host venv is never wanted.
+.venv/
+venv/
+env/
+
+# ── VCS ────────────────────────────────────────────────────────────────────────
+.git/
+.gitignore
+
+# ── Python build/bytecode artefacts ────────────────────────────────────────────
+**/__pycache__/
+*.py[oc]
+*.pyo
+*.egg-info/
+.eggs/
+build/
+dist/
+wheels/
+
+# ── Test, coverage and tool caches ─────────────────────────────────────────────
+tests/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# ── Editor / agent local settings ──────────────────────────────────────────────
+.vscode/
+.idea/
+*.iml
+.claude/
+
+# ── Docs and specs — not needed at runtime ─────────────────────────────────────
+*.md
+docs/
+
+# ── Build-pipeline artefacts ───────────────────────────────────────────────────
+# Handoff files written by metadata_create -> agent_deploy -> metadata_update.
+# They default to the working directory, so a local run leaves them here.
+metadata_ids.json
+deploy_result.json
+buildspec.yml
+Dockerfile
+.dockerignore
+
+# Superseded by pyproject.toml + uv.lock; the image installs with `uv sync --frozen`.
+requirements.txt
